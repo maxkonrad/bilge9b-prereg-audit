@@ -130,7 +130,7 @@ def _load_hf_model_and_tokenizer(cfg: ExperimentConfig, precision: str) -> tuple
     }
 
     if precision == "bf16":
-        load_kwargs["torch_dtype"] = torch.bfloat16
+        load_kwargs["dtype"] = torch.bfloat16
     elif precision == "int8":
         load_kwargs["quantization_config"] = BitsAndBytesConfig(load_in_8bit=True)
     elif precision == "nf4":
@@ -297,6 +297,9 @@ def _run_gsm8k_tr_real(
                     **enc,
                     max_new_tokens=max_new_tokens,
                     do_sample=False,
+                    repetition_penalty=1.0,
+                    temperature=None,
+                    top_p=None,
                     pad_token_id=tokenizer.pad_token_id,
                     eos_token_id=tokenizer.eos_token_id,
                 )

@@ -248,6 +248,9 @@ def diagnose_model_real(
                 **enc,
                 max_new_tokens=wse_cfg.max_new_tokens,
                 do_sample=False,
+                repetition_penalty=1.0,
+                temperature=None,
+                top_p=None,
                 pad_token_id=tokenizer.pad_token_id,
                 eos_token_id=tokenizer.eos_token_id,
             )
@@ -486,6 +489,9 @@ def _eval_gsm8k_subset_quick(
                 **enc,
                 max_new_tokens=wse_cfg.max_new_tokens,
                 do_sample=False,
+                repetition_penalty=1.0,
+                temperature=None,
+                top_p=None,
                 pad_token_id=tokenizer.pad_token_id,
                 eos_token_id=tokenizer.eos_token_id,
             )
