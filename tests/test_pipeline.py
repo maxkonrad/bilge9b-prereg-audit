@@ -15,6 +15,11 @@ from bilge_audit.parser import (
     numbers_match,
 )
 from bilge_audit.plots import generate_all_plots
+from bilge_audit.gd_baselines import (
+    GDBaselineConfig,
+    make_sparse_column_delta_wrapper,
+    run_gd_baselines,
+)
 from bilge_audit.report_gen import render_blog_report
 from bilge_audit.stats import analyze_experiment, holm_bonferroni, paired_mcnemar_and_bootstrap
 from bilge_audit.weight_editor import (
@@ -202,10 +207,15 @@ def test_wse_end_to_end_dry_run(tmp_path: Path) -> None:
     manifest_path = run_weight_space_editing(cfg, WSEConfig(), wse_dir, dry_run=True)
     assert manifest_path.exists()
 
+    # Add both GD baselines (Sparse GD + LoRA) in dry-run mode
+    run_gd_baselines(cfg, WSEConfig(), GDBaselineConfig(), wse_dir, dry_run=True)
+
     analysis = analyze_wse_results(wse_dir, cfg)
     assert "gsm8k_tr::edited_vs_unedited" in analysis["paired_comparisons"]
     assert "gsm8k_tr::edited_vs_random_control" in analysis["paired_comparisons"]
-    assert "tr_mmlu::edited_vs_unedited" in analysis["paired_comparisons"]
+    assert "gsm8k_tr::sparse_gd_vs_wse_edited" in analysis["paired_comparisons"]
+    assert "gsm8k_tr::lora_sft_vs_wse_edited" in analysis["paired_comparisons"]
+    assert "tr_mmlu::lora_sft_vs_unedited" in analysis["paired_comparisons"]
 
     figs = plot_wse_figures(analysis, ana_dir / "figures")
     assert len(figs) == 2
@@ -213,4 +223,40 @@ def test_wse_end_to_end_dry_run(tmp_path: Path) -> None:
         assert fp.exists() and fp.stat().st_size > 1000
 
     report = render_wse_markdown_summary(analysis, ana_dir / "wse_report.md")
-    assert "Weight-Space Editing" in report.read_text(encoding="utf-8")
+    text = report.read_text(encoding="utf-8")
+    assert "Weight-Space Editing" in text
+    assert "Sparse GD" in text
+    assert "LoRA" in text
+
+
+def test_sparse_column_delta_gd_isolation() -> None:
+    import torch
+    import torch.nn as nn
+
+    torch.manual_seed(123)
+    base = nn.Linear(12, 8, bias=False)
+    w_init = base.weight.data.clone()
+    selected = [1, 4, 9]
+    untouched = [i for i in range(12) if i not in selected]
+
+    wrapped = make_sparse_column_delta_wrapper(base, selected)
+    assert sum(p.numel() for p in wrapped.parameters() if p.requires_grad) == 8 * 3
+
+    opt = torch.optim.AdamW([p for p in wrapped.parameters() if p.requires_grad], lr=0.1)
+    x = torch.randn(4, 5, 12)
+    target = torch.randn(4, 5, 8)
+    loss0 = float(((wrapped(x) - target) ** 2).mean().item())
+    for _ in range(15):
+        opt.zero_grad()
+        loss = ((wrapped(x) - target) ** 2).mean()
+        loss.backward()
+        opt.step()
+    loss1 = float(((wrapped(x) - target) ** 2).mean().item())
+    assert loss1 < loss0
+
+    # Merge into base and check: selected columns changed, untouched columns strictly identical
+    cols, orig_cols, l2 = wrapped.merge_into_base()
+    assert cols == selected and l2 > 0.0
+    assert torch.equal(base.weight.data[:, untouched], w_init[:, untouched])
+    assert not torch.equal(base.weight.data[:, selected], w_init[:, selected])
+    assert torch.equal(orig_cols, w_init[:, selected])
