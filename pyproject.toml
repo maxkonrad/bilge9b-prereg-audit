@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bilge-audit"
+version = "1.0.0"
+description = "Preregistered quantization & few-shot evaluation audit for BILGEM-AI/Bilge-9B-base"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "pyyaml>=6.0",
+    "numpy>=1.26",
+    "matplotlib>=3.8",
+]
+
+[project.optional-dependencies]
+gpu = [
+    "torch>=2.3",
+    "transformers>=5.0.0",
+    "accelerate>=1.0.0",
+    "bitsandbytes>=0.45.0",
+    "datasets>=3.0.0",
+    "huggingface_hub>=0.26.0",
+    "tqdm>=4.66",
+]
+dev = [
+    "pytest>=8.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]

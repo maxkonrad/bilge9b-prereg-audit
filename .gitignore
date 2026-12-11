@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.pytest_cache/
+.DS_Store
+.ipynb_checkpoints/
+results/
+analysis/
+dry_run_output/
+*.log

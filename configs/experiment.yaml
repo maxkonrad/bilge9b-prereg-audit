@@ -1,0 +1,45 @@
+experiment_name: "bilge9b-quant-fewshot-prereg-v1"
+protocol_version: "1.0.0"
+seed: 20261212
+
+model:
+  repo_id: "BILGEM-AI/Bilge-9B-base"
+  revision: "main"
+  trust_remote_code: false
+
+conditions:
+  precisions:
+    - "bf16"
+    - "int8"
+    - "nf4"
+  shots:
+    - 0
+    - 5
+
+benchmarks:
+  tr_mmlu:
+    enabled: true
+    dataset_id: "malhajar/mmlu_tr-v0.2"
+    dev_split: "dev"
+    test_split: "test"
+    max_per_subject: 35        # ~1,850-1,995 stratified items across 57 subjects; set null for full split
+    max_seq_length: 2048
+    batch_size: 4
+  gsm8k_tr:
+    enabled: true
+    dataset_id: "ytu-ce-cosmos/gsm8k_tr"
+    split: "train"             # Single unified split (8,792 rows); deterministically partitioned with seed
+    n_fewshot_pool: 5
+    n_test: 500                # Fixed N=500 test slice (zero overlap with 5-shot pool)
+    max_new_tokens: 320
+    batch_size: 8
+    stop_strings:
+      - "\nSoru:"
+      - "\n\nSoru:"
+
+statistics:
+  bootstrap_resamples: 10000
+  confidence_level: 0.95
+  alpha: 0.05
+  equivalence_margin_pp: 1.5   # TOST margin for H3 (±1.5 percentage points)
+  ece_bins: 10
