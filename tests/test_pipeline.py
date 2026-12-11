@@ -17,6 +17,19 @@ from bilge_audit.parser import (
 from bilge_audit.plots import generate_all_plots
 from bilge_audit.report_gen import render_blog_report
 from bilge_audit.stats import analyze_experiment, holm_bonferroni, paired_mcnemar_and_bootstrap
+from bilge_audit.weight_editor import (
+    WSEConfig,
+    _compute_layer_diagnosis_from_arrays,
+    apply_surgical_weight_edit,
+    restore_weight_edit,
+    run_weight_space_editing,
+    save_compact_patch,
+)
+from bilge_audit.wse_analysis import (
+    analyze_wse_results,
+    plot_wse_figures,
+    render_wse_markdown_summary,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -101,3 +114,103 @@ def test_protocol_freeze_and_verify(tmp_path: Path) -> None:
     assert ok and not mismatches
     built = build_frozen_manifest(REPO_ROOT)
     assert len(built["bundle_sha256"]) == 64
+
+
+def test_pytorch_surgical_weight_edit_orthogonality_and_restore(tmp_path: Path) -> None:
+    import torch
+    import torch.nn as nn
+
+    class MockMLP(nn.Module):
+        def __init__(self, d_model: int, d_inter: int) -> None:
+            super().__init__()
+            self.down_proj = nn.Linear(d_inter, d_model, bias=False)
+
+    class MockLayer(nn.Module):
+        def __init__(self, d_model: int, d_inter: int) -> None:
+            super().__init__()
+            self.mlp = MockMLP(d_model, d_inter)
+
+    class MockBackbone(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.layers = nn.ModuleList([MockLayer(16, 32), MockLayer(16, 32)])
+
+    class MockCausalLM(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.model = MockBackbone()
+
+    torch.manual_seed(7)
+    model = MockCausalLM()
+    w0_before = model.model.layers[1].mlp.down_proj.weight.data.clone()
+
+    # Construct synthetic PASS vs FAIL activations along unit direction e_0
+    rng = np.random.default_rng(7)
+    h_pass = rng.normal(0.0, 0.2, size=(10, 16))
+    h_fail = rng.normal(0.0, 0.2, size=(10, 16))
+    h_fail[:, 0] += 3.0
+    z_pass = rng.normal(0.0, 0.5, size=(10, 32))
+    z_fail = rng.normal(0.0, 0.5, size=(10, 32))
+    z_fail[:, :4] += 2.5
+
+    diag = _compute_layer_diagnosis_from_arrays(
+        layer_idx=1,
+        h_pass=h_pass,
+        h_fail=h_fail,
+        z_pass=z_pass,
+        z_fail=z_fail,
+        w_down=w0_before.numpy(),
+    )
+    assert diag.fisher_score > 1.0
+
+    # Apply rank-1 directional ablation (alpha=1.0) on top-4 columns
+    spec, backup = apply_surgical_weight_edit(
+        model=model,
+        diagnoses_by_layer={1: diag},
+        selected_layers=[1],
+        top_k=4,
+        alpha=1.0,
+        mode="directional_ablation",
+    )
+    assert spec.modified_params == 16 * 4
+    assert spec.patch_l2_norm > 0.0
+
+    # Check orthogonality: v^T W_edited[:, S] == 0 for edited columns, untouched cols unchanged
+    w_after = model.model.layers[1].mlp.down_proj.weight.data
+    v = torch.tensor(diag.direction, dtype=torch.float32)
+    edited_cols = spec.columns_by_layer[1]
+    proj_after = torch.matmul(v, w_after[:, edited_cols].float())
+    assert torch.allclose(proj_after, torch.zeros_like(proj_after), atol=1e-5)
+
+    untouched = [c for c in range(32) if c not in edited_cols]
+    assert torch.equal(w_after[:, untouched], w0_before[:, untouched])
+
+    # Compact patch save
+    patch_file = save_compact_patch(model, spec, tmp_path / "patch.pt")
+    assert patch_file.exists() and patch_file.stat().st_size > 100
+
+    # Exact bit-identical restore
+    restore_weight_edit(model, backup)
+    assert torch.equal(model.model.layers[1].mlp.down_proj.weight.data, w0_before)
+
+
+def test_wse_end_to_end_dry_run(tmp_path: Path) -> None:
+    cfg = load_config(REPO_ROOT / "configs" / "experiment.yaml")
+    wse_dir = tmp_path / "results_wse"
+    ana_dir = tmp_path / "analysis_wse"
+
+    manifest_path = run_weight_space_editing(cfg, WSEConfig(), wse_dir, dry_run=True)
+    assert manifest_path.exists()
+
+    analysis = analyze_wse_results(wse_dir, cfg)
+    assert "gsm8k_tr::edited_vs_unedited" in analysis["paired_comparisons"]
+    assert "gsm8k_tr::edited_vs_random_control" in analysis["paired_comparisons"]
+    assert "tr_mmlu::edited_vs_unedited" in analysis["paired_comparisons"]
+
+    figs = plot_wse_figures(analysis, ana_dir / "figures")
+    assert len(figs) == 2
+    for fp in figs:
+        assert fp.exists() and fp.stat().st_size > 1000
+
+    report = render_wse_markdown_summary(analysis, ana_dir / "wse_report.md")
+    assert "Weight-Space Editing" in report.read_text(encoding="utf-8")

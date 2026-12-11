@@ -6,6 +6,8 @@ __pycache__/
 .DS_Store
 .ipynb_checkpoints/
 results/
+results_wse/
 analysis/
+analysis_wse/
 dry_run_output/
 *.log
