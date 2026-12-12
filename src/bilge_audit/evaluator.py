@@ -182,12 +182,13 @@ def _run_tr_mmlu_real(
     pending = [it for it in items if it.item_id not in completed]
 
     if torch.cuda.is_available():
+        torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats()
 
     choice_id_list = [choice_token_ids[ch] for ch in CHOICE_LETTERS]
     t_start = time.perf_counter()
     total_prompt_tokens = 0
-    batch_size = cfg.tr_mmlu.batch_size
+    batch_size = min(cfg.tr_mmlu.batch_size, 2)
 
     with out_jsonl.open("a", encoding="utf-8") as fout:
         for i in range(0, len(pending), batch_size):
@@ -206,13 +207,18 @@ def _run_tr_mmlu_real(
 
             t_b0 = time.perf_counter()
             with torch.inference_mode():
-                out = model(**enc)
-                # Left padding means the final token is always at index -1
+                # Compute lm_head logits ONLY for the final token (avoids ~2.4 GB [B, L, V] OOM)
+                try:
+                    out = model(**enc, use_cache=False, logits_to_keep=1)
+                except TypeError:
+                    out = model(**enc, use_cache=False)
                 last_logits = out.logits[:, -1, :]
                 choice_logits = last_logits[:, choice_id_list].float().cpu().tolist()
+                del out, last_logits
             dt_batch = time.perf_counter() - t_b0
 
             attn_lens = enc["attention_mask"].sum(dim=1).cpu().tolist()
+            del enc
             total_prompt_tokens += int(sum(attn_lens))
 
             for it, logits_4, p_len in zip(batch, choice_logits, attn_lens):
@@ -270,6 +276,7 @@ def _run_gsm8k_tr_real(
     pending = [it for it in items if it.item_id not in completed]
 
     if torch.cuda.is_available():
+        torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats()
 
     t_start = time.perf_counter()
@@ -305,7 +312,8 @@ def _run_gsm8k_tr_real(
                 )
             dt_batch = time.perf_counter() - t_b0
 
-            gen_tokens = gen_out[:, input_len:]
+            gen_tokens = gen_out[:, input_len:].cpu()
+            del enc, gen_out
             for it, tok_row in zip(batch, gen_tokens):
                 # Count non-pad tokens generated
                 non_pad = tok_row[tok_row != tokenizer.pad_token_id]

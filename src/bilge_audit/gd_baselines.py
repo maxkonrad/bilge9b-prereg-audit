@@ -211,6 +211,7 @@ def _train_sft_loop(
         model.enable_input_require_grads()
 
     if torch.cuda.is_available():
+        torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats()
 
     model.train()

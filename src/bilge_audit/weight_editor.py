@@ -325,7 +325,11 @@ def diagnose_model_real(
             enc = tokenizer(text, return_tensors="pt", truncation=True, max_length=2048)
             enc = {k: v.to(model.device) for k, v in enc.items()}
             with torch.inference_mode():
-                _ = model(**enc)
+                try:
+                    _ = model(**enc, use_cache=False, logits_to_keep=1)
+                except TypeError:
+                    _ = model(**enc, use_cache=False)
+            del enc
             for l_idx in range(n_layers):
                 if is_pass:
                     z_pass_lists[l_idx].append(captured_in[l_idx])
@@ -336,6 +340,8 @@ def diagnose_model_real(
     finally:
         for hk in hooks:
             hk.remove()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
     diagnoses: list[LayerDiagnosis] = []
     for l_idx, layer in enumerate(layers):
@@ -660,6 +666,53 @@ def _run_wse_dry(
     return manifest_path
 
 
+def _save_diag_cache(
+    cache_path: Path,
+    diagnoses: list[LayerDiagnosis],
+    diag_rollouts: list[dict[str, Any]],
+) -> None:
+    meta = {
+        "diag_rollouts": diag_rollouts,
+        "layers": [
+            {
+                "layer_idx": d.layer_idx,
+                "fisher_score": d.fisher_score,
+                "cohen_d": d.cohen_d,
+                "direction_norm": d.direction_norm,
+                "n_pass": d.n_pass,
+                "n_fail": d.n_fail,
+            }
+            for d in diagnoses
+        ],
+    }
+    arrays: dict[str, Any] = {"meta_json": np.array(json.dumps(meta, ensure_ascii=False))}
+    for d in diagnoses:
+        arrays[f"dir_{d.layer_idx}"] = d.direction
+        arrays[f"col_{d.layer_idx}"] = d.column_scores
+    np.savez_compressed(cache_path, **arrays)
+
+
+def _load_diag_cache(cache_path: Path) -> tuple[list[LayerDiagnosis], list[dict[str, Any]]]:
+    data = np.load(cache_path, allow_pickle=False)
+    meta = json.loads(str(data["meta_json"]))
+    diagnoses: list[LayerDiagnosis] = []
+    for row in meta["layers"]:
+        l_idx = int(row["layer_idx"])
+        diagnoses.append(
+            LayerDiagnosis(
+                layer_idx=l_idx,
+                fisher_score=float(row["fisher_score"]),
+                cohen_d=float(row["cohen_d"]),
+                direction_norm=float(row["direction_norm"]),
+                n_pass=int(row["n_pass"]),
+                n_fail=int(row["n_fail"]),
+                direction=data[f"dir_{l_idx}"],
+                column_scores=data[f"col_{l_idx}"],
+            )
+        )
+    return diagnoses, list(meta["diag_rollouts"])
+
+
 def run_weight_space_editing(
     cfg: ExperimentConfig,
     wse_cfg: WSEConfig,
@@ -670,8 +723,8 @@ def run_weight_space_editing(
     """Full end-to-end Weight-Space Editing experiment on BILGEM-AI/Bilge-9B-base.
 
     1. Loads strictly disjoint (dev_5shot, diag, val, test) GSM8K-TR splits + TR-MMLU test split.
-    2. Diagnoses failure/loop directions in MLP down_proj across all layers on `diag`.
-    3. Sweeps surgical top-k column rank-1 edits on `val` (reversibly in-memory).
+    2. Diagnoses failure/loop directions in MLP down_proj across all layers on `diag` (cached to Drive).
+    3. Sweeps surgical top-k column rank-1 edits on `val` reversibly in-memory (cached to Drive).
     4. Locks best edit, saves compact `.pt` patch, and evaluates held-out GSM8K-TR & TR-MMLU for:
        - `unedited` (reuses `existing_bf16_results_dir` if already completed!)
        - `wse_edited`
@@ -684,23 +737,31 @@ def run_weight_space_editing(
         return _run_wse_dry(cfg, wse_cfg, out_root)
 
     import shutil
+    import torch
 
     dev_items, diag_items, val_items, test_items = load_disjoint_wse_splits(cfg, wse_cfg, dry_run=False)
     mmlu_items, mmlu_dev, _ = load_tr_mmlu(cfg.tr_mmlu, cfg.seed, dry_run=False)
 
     model, tokenizer, model_meta = _load_hf_model_and_tokenizer(cfg, precision="bf16")
 
-    # Phase 1: Diagnosis on disjoint diag split
+    # Phase 1: Diagnosis on disjoint diag split (with resume cache!)
     t0 = time.perf_counter()
-    print(f"[WSE 1/4] Running diagnosis rollouts & MLP activation probing on {len(diag_items)} disjoint items...", flush=True)
-    diagnoses, diag_rollouts = diagnose_model_real(
-        model=model,
-        tokenizer=tokenizer,
-        diag_items=diag_items,
-        dev_items=dev_items,
-        wse_cfg=wse_cfg,
-        stop_strings=cfg.gsm8k_tr.stop_strings,
-    )
+    diag_cache_path = out_root / "wse_diag_cache.npz"
+    if diag_cache_path.exists():
+        print(f"[WSE 1/4] Loaded cached diagnosis from {diag_cache_path}", flush=True)
+        diagnoses, diag_rollouts = _load_diag_cache(diag_cache_path)
+    else:
+        print(f"[WSE 1/4] Running diagnosis rollouts & MLP activation probing on {len(diag_items)} disjoint items...", flush=True)
+        diagnoses, diag_rollouts = diagnose_model_real(
+            model=model,
+            tokenizer=tokenizer,
+            diag_items=diag_items,
+            dev_items=dev_items,
+            wse_cfg=wse_cfg,
+            stop_strings=cfg.gsm8k_tr.stop_strings,
+        )
+        _save_diag_cache(diag_cache_path, diagnoses, diag_rollouts)
+
     diag_by_layer = {d.layer_idx: d for d in diagnoses}
     ranked_layers = [d.layer_idx for d in sorted(diagnoses, key=lambda x: -x.fisher_score)]
     print(
@@ -709,63 +770,83 @@ def run_weight_space_editing(
         flush=True,
     )
 
-    # Phase 2: Validation sweep (reversible in-memory edits, zero model reloads!)
-    print(f"[WSE 2/4] Evaluating unedited baseline on {len(val_items)} disjoint val items...", flush=True)
-    val_baseline = _eval_gsm8k_subset_quick(
-        model, tokenizer, val_items, dev_items, wse_cfg, cfg.gsm8k_tr.stop_strings
-    )
-    print(
-        f"[WSE 2/4] Val baseline acc={val_baseline['accuracy']*100:.2f}%, "
-        f"trunc/loop={val_baseline['trunc_or_loop_rate']*100:.2f}%",
-        flush=True,
-    )
+    # Phase 2: Validation sweep (reversible in-memory edits, with resume cache!)
+    sweep_cache_path = out_root / "wse_sweep_cache.json"
+    if sweep_cache_path.exists():
+        print(f"[WSE 2/4] Loaded cached val sweep from {sweep_cache_path}", flush=True)
+        sc = json.loads(sweep_cache_path.read_text(encoding="utf-8"))
+        val_baseline = sc["val_baseline"]
+        sweep_rows = sc["val_sweep"]
+        best_row = sc["best_row"]
+    else:
+        print(f"[WSE 2/4] Evaluating unedited baseline on {len(val_items)} disjoint val items...", flush=True)
+        val_baseline = _eval_gsm8k_subset_quick(
+            model, tokenizer, val_items, dev_items, wse_cfg, cfg.gsm8k_tr.stop_strings
+        )
+        print(
+            f"[WSE 2/4] Val baseline acc={val_baseline['accuracy']*100:.2f}%, "
+            f"trunc/loop={val_baseline['trunc_or_loop_rate']*100:.2f}%",
+            flush=True,
+        )
 
-    sweep_rows: list[dict[str, Any]] = []
-    best_row: dict[str, Any] | None = None
-    for n_l in wse_cfg.layer_counts:
-        chosen_layers = ranked_layers[:n_l]
-        for k in wse_cfg.top_k_columns:
-            for alpha in wse_cfg.alphas:
-                spec, backup = apply_surgical_weight_edit(
-                    model=model,
-                    diagnoses_by_layer=diag_by_layer,
-                    selected_layers=chosen_layers,
-                    top_k=k,
-                    alpha=alpha,
-                    mode="directional_ablation",
-                    seed=wse_cfg.seed,
-                )
-                try:
-                    metrics = _eval_gsm8k_subset_quick(
-                        model, tokenizer, val_items, dev_items, wse_cfg, cfg.gsm8k_tr.stop_strings
+        sweep_rows = []
+        best_row = None
+        for n_l in wse_cfg.layer_counts:
+            chosen_layers = ranked_layers[:n_l]
+            for k in wse_cfg.top_k_columns:
+                for alpha in wse_cfg.alphas:
+                    spec, backup = apply_surgical_weight_edit(
+                        model=model,
+                        diagnoses_by_layer=diag_by_layer,
+                        selected_layers=chosen_layers,
+                        top_k=k,
+                        alpha=alpha,
+                        mode="directional_ablation",
+                        seed=wse_cfg.seed,
                     )
-                finally:
-                    restore_weight_edit(model, backup)
+                    try:
+                        metrics = _eval_gsm8k_subset_quick(
+                            model, tokenizer, val_items, dev_items, wse_cfg, cfg.gsm8k_tr.stop_strings
+                        )
+                    finally:
+                        restore_weight_edit(model, backup)
 
-                row = {
-                    "n_layers": n_l,
-                    "layers": chosen_layers,
-                    "top_k": k,
-                    "alpha": alpha,
-                    "modified_params": spec.modified_params,
-                    "modified_fraction_pct": spec.modified_fraction_pct,
-                    "val_accuracy": round(metrics["accuracy"], 5),
-                    "val_trunc_or_loop_rate": round(metrics["trunc_or_loop_rate"], 5),
-                    "val_delta_vs_base": round(metrics["accuracy"] - val_baseline["accuracy"], 5),
-                }
-                sweep_rows.append(row)
-                print(
-                    f"  -> layers={chosen_layers} k={k} alpha={alpha} ({spec.modified_fraction_pct:.4f}% params): "
-                    f"val_acc={metrics['accuracy']*100:.2f}% ({row['val_delta_vs_base']*100:+.2f} pp)",
-                    flush=True,
-                )
-                if best_row is None or (row["val_accuracy"], -row["val_trunc_or_loop_rate"]) > (
-                    best_row["val_accuracy"],
-                    -best_row["val_trunc_or_loop_rate"],
-                ):
-                    best_row = row
+                    row = {
+                        "n_layers": n_l,
+                        "layers": chosen_layers,
+                        "top_k": k,
+                        "alpha": alpha,
+                        "modified_params": spec.modified_params,
+                        "modified_fraction_pct": spec.modified_fraction_pct,
+                        "val_accuracy": round(metrics["accuracy"], 5),
+                        "val_trunc_or_loop_rate": round(metrics["trunc_or_loop_rate"], 5),
+                        "val_delta_vs_base": round(metrics["accuracy"] - val_baseline["accuracy"], 5),
+                    }
+                    sweep_rows.append(row)
+                    print(
+                        f"  -> layers={chosen_layers} k={k} alpha={alpha} ({spec.modified_fraction_pct:.4f}% params): "
+                        f"val_acc={metrics['accuracy']*100:.2f}% ({row['val_delta_vs_base']*100:+.2f} pp)",
+                        flush=True,
+                    )
+                    if best_row is None or (row["val_accuracy"], -row["val_trunc_or_loop_rate"]) > (
+                        best_row["val_accuracy"],
+                        -best_row["val_trunc_or_loop_rate"],
+                    ):
+                        best_row = row
+
+        sweep_cache_path.write_text(
+            json.dumps(
+                {"val_baseline": val_baseline, "val_sweep": sweep_rows, "best_row": best_row},
+                indent=2,
+                ensure_ascii=False,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
 
     assert best_row is not None
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
     print(
         f"[WSE 3/4] Locked winning edit: layers={best_row['layers']}, k={best_row['top_k']}, "
         f"alpha={best_row['alpha']} -> evaluating held-out GSM8K-TR & TR-MMLU...",
