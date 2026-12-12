@@ -11,9 +11,9 @@
 
 ## 1. Motivasyon: MIT CSAIL'in 131.072 Ağırlığı ve Cochran'ın Denetimi
 
-Kasım 2026'da MIT CSAIL, `Qwen3.5-0.8B` modelinde gradient descent olmadan sadece 131.072 ağırlığa (%0.016) cerrahi müdahale ederek (**Weight-Space Programming**) MATH-500 doğruluğunu %7.9'dan %48.1'e çıkardığını duyurdu. Kısa süre sonra Theodore O. Cochran (*arXiv:2612.05890*), ön kayıtlı bir baseline denetimiyle bu kazanımın **%82'sinin** ağırlıklara hiç dokunmadan yalnızca inference ayarıyla (`thinking off`) yakalandığını gösterdi.
+Kasım 2026'da MIT CSAIL, `Qwen3.5-0.8B` modelinde gradient descent olmadan sadece 131.072 ağırlığa (%0.016) cerrahi müdahale ederek (**Weight-Space Programming**) MATH-500 doğruluğunu %7.9'dan %48.1'e çıkardığını duyurdu. Kısa süre sonra Theodore O. Cochran ([arXiv:2612.05890](https://arxiv.org/abs/2612.05890)), ön kayıtlı bir baseline denetimiyle bu kazanımın **%82'sinin** ağırlıklara hiç dokunmadan yalnızca inference ayarıyla (`thinking off`) yakalandığını gösterdi.
 
-Biz aynı bilimsel soruyu **sıfırdan Türkçe öncelikli eğitilmiş 9B bir temel modelde** (`BILGEM-AI/Bilge-9B-base`) sorduk:
+Biz aynı bilimsel soruyu **sıfırdan Türkçe öncelikli eğitilmiş 9B bir temel modelde** ([`BILGEM-AI/Bilge-9B-base`](https://huggingface.co/BILGEM-AI/Bilge-9B-base)) sorduk:
 - Ağırlıkların yalnızca **%0.0116'sına** (`1,048,576 / 9,031,693,312`) eğitim yapmadan cerrahi müdahale etmek Türkçe matematik muhakemesini (`GSM8K-TR`) iyileştirir mi?
 - Aynı katman ve aynı sütunlarda **gradient descent** (Masked Sparse GD) ve standart **BF16 LoRA** (`r=16`) ile kıyaslandığında ne olur?
 - Genel Türkçe bilgi (**TR-MMLU**, 57 konu, `N=1,995`) üzerinde yan etki / unutma (*catastrophic forgetting*) oluşur mu?
@@ -53,7 +53,7 @@ Boris'in aynı mesafeyi tırmanması için gereken tırmanış sayısı: 30.000 
 Cevap: 4
 ```
 
-![Inference Config Tuzağı vs. Ağırlık Müdahaleleri](figures/fig1_inference_trap_vs_weight_edits.png)
+![Inference Config Tuzağı vs. Ağırlık Müdahaleleri](https://raw.githubusercontent.com/maxkonrad/bilge9b-prereg-audit/main/docs/figures/fig1_inference_trap_vs_weight_edits.png)
 
 > **Pratik Ders:** `BILGEM-AI/Bilge-9B-base` ile greedy değerlendirme veya 5-shot çıkarım yapan herkes `model.generate(..., repetition_penalty=1.0)` geçmelidir; aksi hâlde modelin gerçek kapasitesinin tamamı sessizce gizleniyor.
 
@@ -74,7 +74,7 @@ Cevap: 4
 ### Cerrahi Weight-Space Editing Nasıl Çalıştı?
 1. **Katman Ayrışımı (`diag`, `N=120`):** Modelin doğru çözdüğü (`77/120`) ve yanlış çözdüğü (`43/120`) üretimlerde 36 transformer katmanının tamamında `mlp.down_proj` aktivasyonları toplandı. Fisher ayrışım skoru en yüksek 4 katman keskin biçimde geç-orta katmanlarda kümelendi: **Katman `[30, 27, 28, 29]`**.
 
-![Bilge-9B-base Katman Bazlı Hata Ayrışımı](figures/wse_fig1_layer_separability.png)
+![Bilge-9B-base Katman Bazlı Hata Ayrışımı](https://raw.githubusercontent.com/maxkonrad/bilge9b-prereg-audit/main/docs/figures/wse_fig1_layer_separability.png)
 
 2. **Sütun Lokalizasyonu & Rank-1 Cerrahi:** Her katmanda başarısızlık yönüne ($\hat{v}_l = \text{unit}(\mu_{\text{fail},l} - \mu_{\text{pass},l})$) en fazla pozitif katkı yapan `top-k` `mlp.down_proj` sütunu seçildi ve optimizer/backprop olmadan doğrudan projeksiyon çıkarıldı:
    $$W_{l, [:, S_l]} \leftarrow W_{l, [:, S_l]} - \alpha \, \hat{v}_l (\hat{v}_l^\top W_{l, [:, S_l]})$$
@@ -95,7 +95,7 @@ Ayrık doğrulama setinde (`N=80`, baseline `%65.00`) 18 farklı `(katman sayıs
 
 **Ancak** aynı kilitlenmiş yamayı dokunulmamış **`N=500` held-out** test setinde çalıştırdığımızda bu `+6.25 yp` sıçrama tamamen eridi (**`-1.00 yp`**, %95 GA `[-3.60, +1.80]`, McNemar `p = 0.5682`):
 
-![Validation Serabı vs. Held-Out Gerçeklik Kontrolü](figures/fig2_val_mirage_vs_heldout.png)
+![Validation Serabı vs. Held-Out Gerçeklik Kontrolü](https://raw.githubusercontent.com/maxkonrad/bilge9b-prereg-audit/main/docs/figures/fig2_val_mirage_vs_heldout.png)
 
 Bu tablo, ağırlık düzenleme araştırmalarında neden **küçük bir validation seti üzerinde tarama yapıp oradaki en iyi skoru raporlamanın tehlikeli olduğunu** somut olarak gösteriyor: `N=80`'de yalnızca 5 ekstra soruyu doğru bilmek `+6.25 yp` olarak görünür ve çoklu tarama (*selection bias*) bunu kolayca gerçek bir mekanik kazanım gibi gösterebilir.
 
@@ -111,7 +111,7 @@ Bu tablo, ağırlık düzenleme araştırmalarında neden **küçük bir validat
 | **Aynı Sütunlar Sparse GD (`sparse_gd`)** | `1,048,576` (%0.0116) | **65.60%** `[61.40%, 69.80%]` | `96.0%` / `4.0%` / `3.2%` | **55.54%** `[53.38%, 57.69%]` |
 | **Standart BF16 LoRA (`lora_sft`)** | `47,185,920` (%0.5224) | **66.80%** `[62.60%, 70.80%]` | **`98.8%`** / **`1.2%`** / **`1.4%`** | **56.39%** `[54.24%, 58.60%]` |
 
-![5 Kollu Held-Out Karşılaştırma](figures/fig3_five_arm_heldout_and_forgetting.png)
+![5 Kollu Held-Out Karşılaştırma](https://raw.githubusercontent.com/maxkonrad/bilge9b-prereg-audit/main/docs/figures/fig3_five_arm_heldout_and_forgetting.png)
 
 ### Eşleştirilmiş İstatistiksel Testler (10.000 Bootstrap + Tam McNemar)
 - **GSM8K-TR (`WSE − Unedited`):** `-1.00 yp` `[-3.60, +1.80]`, `n10=22 / n01=27`, `p = 0.5682`
@@ -129,4 +129,4 @@ Bu tablo, ağırlık düzenleme araştırmalarında neden **küçük bir validat
 
 ## 6. Tekrarlanabilirlik
 
-Tüm kod, dondurulmuş protokol, analiz JSON'ları ([wse_summary_stats.json](data/wse_summary_stats.json)) ve Colab Pro A100 defteri ([bilge9b_wse_colab.ipynb](../notebooks/bilge9b_wse_colab.ipynb)) bu repoda açıktır. Deneyin tamamı tek bir NVIDIA A100 (40 GB) GPU üzerinde ~1.5 saatte sıfırdan yeniden üretilebilir.
+Tüm kod, dondurulmuş ön kayıt protokolü ([PREREGISTRATION.md](https://github.com/maxkonrad/bilge9b-prereg-audit/blob/main/PREREGISTRATION.md)), analiz JSON'ları ([wse_summary_stats.json](https://github.com/maxkonrad/bilge9b-prereg-audit/blob/main/docs/data/wse_summary_stats.json)) ve Colab Pro A100 defteri ([bilge9b_wse_colab.ipynb](https://github.com/maxkonrad/bilge9b-prereg-audit/blob/main/notebooks/bilge9b_wse_colab.ipynb)) [maxkonrad/bilge9b-prereg-audit](https://github.com/maxkonrad/bilge9b-prereg-audit) GitHub deposunda açıktır. Deneyin tamamı tek bir NVIDIA A100 (40 GB) GPU üzerinde ~1.5 saatte sıfırdan yeniden üretilebilir.
