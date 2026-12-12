@@ -76,11 +76,9 @@ Cevap: 4
 
 ![Bilge-9B-base Katman Bazlı Hata Ayrışımı](https://raw.githubusercontent.com/maxkonrad/bilge9b-prereg-audit/main/docs/figures/wse_fig1_layer_separability.png)
 
-2. **Sütun Lokalizasyonu & Rank-1 Cerrahi:** Her katmanda başarısızlık yönüne (`v̂_l = normalize(μ_fail,l − μ_pass,l)`) en fazla pozitif katkı yapan `top-k` `mlp.down_proj` sütunu seçildi ve optimizer/backprop olmadan doğrudan projeksiyon çıkarıldı:
+2. **Sütun Lokalizasyonu & Rank-1 Cerrahi:** Her katmanda başarısızlık yönüne ($\hat{v}_l = \mathrm{unit}(\mu_{\mathrm{fail},l} - \mu_{\mathrm{pass},l})$) en fazla pozitif katkı yapan `top-k` `mlp.down_proj` sütunu seçildi ve optimizer/backprop olmadan doğrudan projeksiyon çıkarıldı:
 
-   ```text
-   W_l[:, S_l]  ←  W_l[:, S_l]  −  α · v̂_l · (v̂_lᵀ · W_l[:, S_l])
-   ```
+$$W_{l, [:, S_l]} \leftarrow W_{l, [:, S_l]} - \alpha \, \hat{v}_l (\hat{v}_l^\top W_{l, [:, S_l]})$$
 3. **5 Kontrollü Kol (A100 40GB, BF16):**
    - `unedited`: Dokunulmamış `Bilge-9B-base`
    - `wse_edited`: Kilitlenen cerrahi yama (`layers=[30, 27, 28, 29], k=64, alpha=1.5` → `1,048,576` ağırlık = `%0.01161`, L2 norm `3.865`, SHA-256 `68fa5e58a77a29bc…`)
